@@ -1,7 +1,7 @@
 {
     "image": "mcr.microsoft.com/devcontainers/javascript-node:24",
 
-    "postCreateCommand": "pnpm config set store-dir /home/node/.local/share/pnpm/store && CI=true pnpm install --frozen-lockfile",
+    "postCreateCommand": "npm install --global @openai/codex @github/copilot && pnpm config set store-dir /home/node/.local/share/pnpm/store && CI=true pnpm install --frozen-lockfile",
 
     "customizations": {
         "vscode": {

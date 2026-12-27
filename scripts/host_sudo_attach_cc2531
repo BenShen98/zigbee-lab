@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 [<running-container>] [--container <name>] [--device </dev/ttyUSB0|/dev/ttyACM0> ...]" >&2
+}
+
+container=""
+serial_devices=()
+while (($#)); do
+  case "$1" in
+    --container)
+      if (($# < 2)) || [[ -n "$container" ]]; then
+        usage
+        exit 2
+      fi
+      container="$2"
+      shift 2
+      ;;
+    --device)
+      if (($# < 2)); then
+        usage
+        exit 2
+      fi
+      serial_devices+=("$2")
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --*)
+      usage
+      exit 2
+      ;;
+    *)
+      if [[ -z "$container" ]]; then
+        container="$1"
+      else
+        serial_devices+=("$1")
+      fi
+      shift
+      ;;
+  esac
+done
+
+if ((EUID == 0)); then
+  echo "Do not run this script with sudo; it uses sudo only when needed." >&2
+  exit 2
+fi
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+devcontainer_config="$repo_root/.devcontainer/devcontainer.json"
+if ! command -v docker >/dev/null 2>&1; then
+  echo "The Docker CLI was not found. Enable Docker Desktop's WSL integration." >&2
+  exit 1
+fi
+
+container_inferred=0
+if [[ -z "$container" ]]; then
+  container_inferred=1
+  if ! running_containers="$(docker ps --filter "label=devcontainer.config_file=$devcontainer_config" --format '{{.Names}}')"; then
+    echo "Could not query running Docker containers." >&2
+    exit 1
+  fi
+  mapfile -t matching_containers <<<"$running_containers"
+  if [[ -z "$running_containers" ]]; then
+    matching_containers=()
+  fi
+  if ((${#matching_containers[@]} > 1)); then
+    echo "Found multiple running Dev Containers for $repo_root; specify one with --container:" >&2
+    printf '  %s\n' "${matching_containers[@]}" >&2
+    exit 1
+  elif ((${#matching_containers[@]} == 0)); then
+    echo "No running Dev Container found for $repo_root. Start or reopen this workspace in the container first." >&2
+    exit 1
+  fi
+  container="${matching_containers[0]}"
+fi
+
+if ! container_info="$(docker inspect --format '{{.Id}} {{.State.Running}} {{index .Config.Labels "devcontainer.config_file"}}' "$container")"; then
+  echo "Could not inspect container '$container'." >&2
+  exit 1
+fi
+read -r container_id running config_file <<<"$container_info"
+if [[ "$running" != true || "$config_file" != "$devcontainer_config" ]]; then
+  echo "Container '$container' is not a running Dev Container for this workspace." >&2
+  exit 1
+fi
+
+devices_inferred=0
+if ((${#serial_devices[@]} == 0)); then
+  devices_inferred=1
+  if ! command -v usbipd.exe >/dev/null 2>&1; then
+    echo "usbipd.exe was not found. Install usbipd-win on Windows and enable WSL interop." >&2
+    exit 1
+  fi
+
+  shopt -s nullglob
+  preexisting_serial_devices=(/dev/ttyUSB* /dev/ttyACM*)
+  newly_attached_devices=0
+
+  usbipd_list="$(usbipd.exe list | tr -d '\r')"
+  # Flipper Zero's normal USB CLI/RPC interface is the STM32 virtual COM
+  # device 0483:5740.  Match its VID:PID explicitly because the Windows
+  # device description is localized (for example, "USB 串行设备") and may not
+  # contain one of the generic USB-UART names below.
+
+  # Texas Instruments CC2531 / Zigbee USB device.
+  # Match VID:PID explicitly; do not rely on localized Windows descriptions.
+  # Only devices with VID:PID 0451:16A8 are automatically attached.
+  mapfile -t usb_serial_lines < <(
+    awk '
+      $1 ~ /^[0-9]+-[0-9]+([.][0-9]+)*$/ &&
+      tolower($2) == "0451:16a8" {
+        print
+      }
+    ' <<<"$usbipd_list"
+  )
+
+  for device_line in "${usb_serial_lines[@]}"; do
+    bus_id="${device_line%%[[:space:]]*}"
+    if [[ "$device_line" == *"Not shared"* ]]; then
+      echo "USB serial device $bus_id is not shared. Run this once in Administrator PowerShell:" >&2
+      echo "  usbipd bind --busid $bus_id" >&2
+      exit 1
+    elif [[ "$device_line" == *"Shared"* ]]; then
+      echo "Attaching USB serial device $bus_id to WSL..."
+      usbipd.exe attach --wsl --busid "$bus_id"
+      newly_attached_devices=$((newly_attached_devices + 1))
+    elif [[ "$device_line" == *"Attached"* ]]; then
+      echo "USB serial device $bus_id is already attached to WSL."
+    else
+      echo "Could not determine USB serial device state from usbipd.exe list:" >&2
+      echo "  $device_line" >&2
+      exit 1
+    fi
+  done
+
+  for _ in {1..10}; do
+    serial_devices=(/dev/ttyUSB* /dev/ttyACM*)
+    new_serial_devices=()
+    for device in "${serial_devices[@]}"; do
+      already_present=0
+      for existing_device in "${preexisting_serial_devices[@]}"; do
+        if [[ "$device" == "$existing_device" ]]; then
+          already_present=1
+          break
+        fi
+      done
+      ((already_present)) || new_serial_devices+=("$device")
+    done
+    ((${#serial_devices[@]} > 0 && ${#new_serial_devices[@]} >= newly_attached_devices)) && break
+    sleep 1
+  done
+  if ((${#new_serial_devices[@]} < newly_attached_devices)); then
+    echo "A USB device was attached to WSL but no matching new ttyUSB/ttyACM node appeared." >&2
+    exit 1
+  fi
+fi
+if ((${#serial_devices[@]} == 0)); then
+  echo "No serial device found at /dev/ttyUSB* or /dev/ttyACM* after attaching USB devices to WSL." >&2
+  exit 1
+fi
+
+for device in "${serial_devices[@]}"; do
+  if [[ ! "$device" =~ ^/dev/tty(USB|ACM)[0-9]+$ || ! -c "$device" ]]; then
+    echo "Not a WSL ttyUSB/ttyACM character device: $device" >&2
+    exit 1
+  fi
+done
+
+printf 'Container: %s%s\n' "$container" "$([[ "$container_inferred" == 1 ]] && printf ' (auto-detected)')"
+printf 'Devices:\n'
+for device in "${serial_devices[@]}"; do
+  printf '  %s%s\n' "$device" "$([[ "$devices_inferred" == 1 ]] && printf ' (auto-detected)')"
+done
+if ((container_inferred || devices_inferred)); then
+  if [[ ! -t 0 ]]; then
+    echo "Interactive confirmation is required for auto-detected targets. Specify them explicitly to proceed non-interactively." >&2
+    exit 1
+  fi
+  read -r -p "Attach these devices to this container? [y/N] " confirmation
+  case "$confirmation" in
+    [yY]|[yY][eE][sS]) ;;
+    *) echo "Cancelled."; exit 1 ;;
+  esac
+fi
+
+cgroup_info="$(docker exec "$container" cat /proc/self/cgroup)"
+if grep -q '^0::' <<<"$cgroup_info"; then
+  cgroup_version=2
+else
+  cgroup_version=1
+  device_cgroup="$(awk -F: '$2 == "devices" { print $3; exit }' <<<"$cgroup_info")"
+  if [[ "$device_cgroup" != "/docker/$container_id" ]]; then
+    echo "Unsupported device cgroup path: $device_cgroup" >&2
+    exit 1
+  fi
+  cgroup_dir="/sys/fs/cgroup/devices$device_cgroup"
+  if [[ ! -e "$cgroup_dir/devices.allow" ]]; then
+    echo "Cannot access $cgroup_dir/devices.allow" >&2
+    exit 1
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    echo "sudo is required to grant device access to this container." >&2
+    exit 1
+  fi
+fi
+
+for device in "${serial_devices[@]}"; do
+  read -r major_hex minor_hex <<<"$(stat -c '%t %T' "$device")"
+  major=$((16#$major_hex))
+  minor=$((16#$minor_hex))
+  old_numbers="$(docker exec --user root "$container" stat -c '%t %T' "$device" 2>/dev/null || true)"
+  old_major=""
+  old_minor=""
+  if [[ -n "$old_numbers" ]]; then
+    read -r old_major_hex old_minor_hex <<<"$old_numbers"
+    old_major=$((16#$old_major_hex))
+    old_minor=$((16#$old_minor_hex))
+  fi
+
+  rule_added=0
+  if ((cgroup_version == 1)); then
+    if ! awk -v device="$major:$minor" '$1 == "c" && $2 == device && $3 ~ /r/ && $3 ~ /w/ { found = 1 } END { exit !found }' \
+      "$cgroup_dir/devices.list"; then
+      printf 'c %d:%d rw\n' "$major" "$minor" | sudo tee "$cgroup_dir/devices.allow" >/dev/null
+      rule_added=1
+    fi
+  fi
+  if ! docker exec --user root "$container" sh -c \
+    'rm -f -- "$1" && mknod -m 0660 "$1" c "$2" "$3" && chown root:dialout "$1" && chmod 0660 "$1"' \
+    sh "$device" "$major" "$minor"; then
+    if ((cgroup_version == 1 && rule_added)); then
+      printf 'c %d:%d rw\n' "$major" "$minor" | sudo tee "$cgroup_dir/devices.deny" >/dev/null
+    fi
+    exit 1
+  fi
+  if ((cgroup_version == 1)) && [[ -n "$old_major" && ( "$old_major" != "$major" || "$old_minor" != "$minor" ) ]] && \
+    awk -v device="$old_major:$old_minor" '$1 == "c" && $2 == device && $3 ~ /r/ && $3 ~ /w/ { found = 1 } END { exit !found }' \
+      "$cgroup_dir/devices.list"; then
+    printf 'c %d:%d rw\n' "$old_major" "$old_minor" | sudo tee "$cgroup_dir/devices.deny" >/dev/null
+  fi
+  echo "Attached $device (major $major, minor $minor) to $container."
+done
